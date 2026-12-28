@@ -290,25 +290,6 @@ std::array<T, N> operator*(std::array<T, N> a, C b) {
     return a;
 }
 
-// Value of k-th B-Spline basic function at t.
-inline double Bspline(size_t k, double t) {
-    assert(0 <= t && t < 1);
-    assert(k < 4);
-
-    switch (k) {
-        case 0:
-            return (t * (t * (-t + 3) - 3) + 1) / 6;
-        case 1:
-            return (t * t * (3 * t - 6) + 4) / 6;
-        case 2:
-            return (t * (t * (-3 * t + 3) + 3) + 1) / 6;
-        case 3:
-            return t * t * t / 6;
-        default:
-            return 0;
-    }
-}
-
 // Evaluate all 4 cubic B-Spline basis functions at t at once.
 inline void Bspline4(double t, double out[4]) {
     assert(0 <= t && t < 1);
@@ -494,7 +475,33 @@ class control_lattice_dense : public control_lattice<NDim> {
             size_t    m = phi.size();
 
             size_t strides[NDim];
-            for(unsigned d = 0; d < NDim; ++d) strides[d] = delta.stride_at(d);
+            for(unsigned d = 0; d < NDim; ++d) strides[d] = phi.stride_at(d);
+
+            auto accumulate = [&](ptrdiff_t l, double *td, double *to) {
+                auto p = coo_begin[l];
+                auto v = val_begin[l];
+
+                if (!boxed(coo_min, p, coo_max)) return;
+
+                index<NDim> i;
+                double b[NDim][4];
+
+                for(unsigned d = 0; d < NDim; ++d) {
+                    double u = (p[d] - cmin[d]) * hinv[d];
+                    double fu = floor(u);
+                    i[d] = static_cast<size_t>(static_cast<ptrdiff_t>(fu) - 1);
+                    Bspline4(u - fu, b[d]);
+                }
+
+                std::array< double, power<4, NDim>::value > w;
+                double *w_out = w.data();
+                double sum_w2 = 0.0;
+                stencil_ops<0, NDim>::weights(b, 1.0, w_out, sum_w2);
+
+                size_t base = phi.base_index(i, 4);
+                const double *w_in = w.data();
+                stencil_ops<0, NDim>::scatter(td + base, to + base, strides, w_in, v, sum_w2);
+            };
 
 #ifdef _OPENMP
 #pragma omp parallel
@@ -510,70 +517,22 @@ class control_lattice_dense : public control_lattice<NDim> {
 
 #pragma omp for
                 for(ptrdiff_t l = 0; l < n; ++l) {
-                    auto p = coo_begin[l];
-                    auto v = val_begin[l];
-
-                    if (!boxed(coo_min, p, coo_max)) continue;
-
-                    index<NDim> i;
-                    double b[NDim][4];
-
-                    for(unsigned d = 0; d < NDim; ++d) {
-                        double u = (p[d] - cmin[d]) * hinv[d];
-                        double fu = floor(u);
-                        i[d] = static_cast<size_t>(static_cast<ptrdiff_t>(fu) - 1);
-                        Bspline4(u - fu, b[d]);
-                    }
-
-                    std::array< double, power<4, NDim>::value > w;
-                    double *w_out = w.data();
-                    double sum_w2 = 0.0;
-                    stencil_ops<0, NDim>::weights(b, 1.0, w_out, sum_w2);
-
-                    size_t base = t_delta.base_index(i, 4);
-                    const double *w_in = w.data();
-                    stencil_ops<0, NDim>::scatter(td + base, to + base, strides, w_in, v, sum_w2);
+                    accumulate(l, td, to);
                 }
 
-                {
-                    for(ptrdiff_t i = 0; i < static_cast<ptrdiff_t>(m); ++i) {
+                for(ptrdiff_t i = 0; i < static_cast<ptrdiff_t>(m); ++i) {
 #pragma omp atomic
-                        delta[i] += t_delta[i];
+                    delta[i] += t_delta[i];
 #pragma omp atomic
-                        omega[i] += t_omega[i];
-                    }
+                    omega[i] += t_omega[i];
                 }
             }
 #else
-            {
-                double *td = delta.data();
-                double *to = omega.data();
+            double *td = delta.data();
+            double *to = omega.data();
 
-                for(ptrdiff_t l = 0; l < n; ++l) {
-                    auto p = coo_begin[l];
-                    auto v = val_begin[l];
-
-                    if (!boxed(coo_min, p, coo_max)) continue;
-
-                    index<NDim> i;
-                    double b[NDim][4];
-
-                    for(unsigned d = 0; d < NDim; ++d) {
-                        double u = (p[d] - cmin[d]) * hinv[d];
-                        double fu = floor(u);
-                        i[d] = static_cast<size_t>(static_cast<ptrdiff_t>(fu) - 1);
-                        Bspline4(u - fu, b[d]);
-                    }
-
-                    std::array< double, power<4, NDim>::value > w;
-                    double *w_out = w.data();
-                    double sum_w2 = 0.0;
-                    stencil_ops<0, NDim>::weights(b, 1.0, w_out, sum_w2);
-
-                    size_t base = delta.base_index(i, 4);
-                    const double *w_in = w.data();
-                    stencil_ops<0, NDim>::scatter(td + base, to + base, strides, w_in, v, sum_w2);
-                }
+            for(ptrdiff_t l = 0; l < n; ++l) {
+                accumulate(l, td, to);
             }
 #endif
 
