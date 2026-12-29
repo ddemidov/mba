@@ -123,6 +123,25 @@ class multi_array {
             return buf.data();
         }
 
+        size_t stride_at(unsigned d) const {
+            return static_cast<size_t>(stride[d]);
+        }
+
+        size_t base_index(const index<N> &i, size_t extent) const {
+            size_t p = 0;
+            for(int d = 0; d < N; ++d) {
+#ifndef NDEBUG
+                if (i[d] >= static_cast<size_t>(sizes[d]) ||
+                    i[d] + extent > static_cast<size_t>(sizes[d]))
+                    throw std::out_of_range("Index is out of range in mba::multi_array");
+#else
+                (void)extent;
+#endif
+                p += static_cast<size_t>(stride[d]) * i[d];
+            }
+            return p;
+        }
+
         void read(std::ifstream &f) {
             precondition(static_cast<bool>(f.read((char*)sizes.data(), sizeof(sizes))), "file i/o error");
             precondition(static_cast<bool>(f.read((char*)stride.data(), sizeof(stride))), "file i/o error");
@@ -271,24 +290,86 @@ std::array<T, N> operator*(std::array<T, N> a, C b) {
     return a;
 }
 
-// Value of k-th B-Spline basic function at t.
-inline double Bspline(size_t k, double t) {
+// Evaluate all 4 cubic B-Spline basis functions at t at once.
+inline void Bspline4(double t, double out[4]) {
     assert(0 <= t && t < 1);
-    assert(k < 4);
-
-    switch (k) {
-        case 0:
-            return (t * (t * (-t + 3) - 3) + 1) / 6;
-        case 1:
-            return (t * t * (3 * t - 6) + 4) / 6;
-        case 2:
-            return (t * (t * (-3 * t + 3) + 3) + 1) / 6;
-        case 3:
-            return t * t * t / 6;
-        default:
-            return 0;
-    }
+    const double t2 = t * t;
+    out[0] = (t * (t * (-t + 3.0) - 3.0) + 1.0) / 6.0;
+    out[1] = (t2 * (3.0 * t - 6.0) + 4.0) / 6.0;
+    out[2] = (t * (t * (-3.0 * t + 3.0) + 3.0) + 1.0) / 6.0;
+    out[3] = (t2 * t) / 6.0;
 }
+
+template <unsigned Dim, unsigned NDim, bool IsLast = (Dim + 1 == NDim)>
+struct stencil_ops {
+    static inline void eval(const double *phi, const size_t *strides,
+                            const double b[][4], double w_prefix, double &f) {
+        const size_t st = strides[Dim];
+        for (unsigned k = 0; k < 4; ++k) {
+            stencil_ops<Dim + 1, NDim>::eval(
+                    phi + k * st, strides, b, w_prefix * b[Dim][k], f);
+        }
+    }
+
+    static inline void weights(const double b[][4], double w_prefix,
+                               double *&w_out, double &sum_w2) {
+        for (unsigned k = 0; k < 4; ++k) {
+            stencil_ops<Dim + 1, NDim>::weights(
+                    b, w_prefix * b[Dim][k], w_out, sum_w2);
+        }
+    }
+
+    static inline void scatter(double *delta, double *omega, const size_t *strides,
+                               const double *&w_in, double v, double sum_w2) {
+        const size_t st = strides[Dim];
+        for (unsigned k = 0; k < 4; ++k) {
+            stencil_ops<Dim + 1, NDim>::scatter(
+                    delta + k * st, omega + k * st, strides, w_in, v, sum_w2);
+        }
+    }
+};
+
+template <unsigned Dim, unsigned NDim>
+struct stencil_ops<Dim, NDim, true> {
+    static inline void eval(const double *phi, const size_t *,
+                            const double b[][4], double w_prefix, double &f) {
+        const double *bl = b[Dim];
+        f += (w_prefix * bl[0]) * phi[0];
+        f += (w_prefix * bl[1]) * phi[1];
+        f += (w_prefix * bl[2]) * phi[2];
+        f += (w_prefix * bl[3]) * phi[3];
+    }
+
+    static inline void weights(const double b[][4], double w_prefix,
+                               double *&w_out, double &sum_w2) {
+        const double *bl = b[Dim];
+        const double w0 = w_prefix * bl[0];
+        const double w1 = w_prefix * bl[1];
+        const double w2 = w_prefix * bl[2];
+        const double w3 = w_prefix * bl[3];
+        w_out[0] = w0;
+        w_out[1] = w1;
+        w_out[2] = w2;
+        w_out[3] = w3;
+        sum_w2 += w0 * w0;
+        sum_w2 += w1 * w1;
+        sum_w2 += w2 * w2;
+        sum_w2 += w3 * w3;
+        w_out += 4;
+    }
+
+    static inline void scatter(double *delta, double *omega, const size_t *,
+                               const double *&w_in, double v, double sum_w2) {
+        for (unsigned k = 0; k < 4; ++k) {
+            const double w1  = w_in[k];
+            const double w2  = w1 * w1;
+            const double phi = v * w1 / sum_w2;
+            delta[k] += w2 * phi;
+            omega[k] += w2;
+        }
+        w_in += 4;
+    }
+};
 
 // Checks if p is between lo and hi
 template <typename T, size_t N>
@@ -393,6 +474,36 @@ class control_lattice_dense : public control_lattice<NDim> {
             ptrdiff_t n = std::distance(coo_begin, coo_end);
             size_t    m = phi.size();
 
+            size_t strides[NDim];
+            for(unsigned d = 0; d < NDim; ++d) strides[d] = phi.stride_at(d);
+
+            auto accumulate = [&](ptrdiff_t l, double *td, double *to) {
+                auto p = coo_begin[l];
+                auto v = val_begin[l];
+
+                if (!boxed(coo_min, p, coo_max)) return;
+
+                index<NDim> i;
+                double b[NDim][4];
+
+                for(unsigned d = 0; d < NDim; ++d) {
+                    double u = (p[d] - cmin[d]) * hinv[d];
+                    double fu = floor(u);
+                    i[d] = static_cast<size_t>(static_cast<ptrdiff_t>(fu) - 1);
+                    Bspline4(u - fu, b[d]);
+                }
+
+                std::array< double, power<4, NDim>::value > w;
+                double *w_out = w.data();
+                double sum_w2 = 0.0;
+                stencil_ops<0, NDim>::weights(b, 1.0, w_out, sum_w2);
+
+                size_t base = phi.base_index(i, 4);
+                const double *w_in = w.data();
+                stencil_ops<0, NDim>::scatter(td + base, to + base, strides, w_in, v, sum_w2);
+            };
+
+#ifdef _OPENMP
 #pragma omp parallel
             {
                 multi_array<double, NDim> t_delta(grid);
@@ -401,56 +512,31 @@ class control_lattice_dense : public control_lattice<NDim> {
                 std::fill(t_delta.data(), t_delta.data() + t_delta.size(), 0.0);
                 std::fill(t_omega.data(), t_omega.data() + t_omega.size(), 0.0);
 
+                double *td = t_delta.data();
+                double *to = t_omega.data();
+
 #pragma omp for
                 for(ptrdiff_t l = 0; l < n; ++l) {
-                    auto p = coo_begin[l];
-                    auto v = val_begin[l];
-
-                    if (!boxed(coo_min, p, coo_max)) continue;
-
-                    index<NDim> i;
-                    point<NDim> s;
-
-                    for(unsigned d = 0; d < NDim; ++d) {
-                        double u = (p[d] - cmin[d]) * hinv[d];
-                        i[d] = floor(u) - 1;
-                        s[d] = u - floor(u);
-                    }
-
-                    std::array< double, power<4, NDim>::value > w;
-                    double sum_w2 = 0.0;
-
-                    for(grid_iterator<NDim> d(4); d; ++d) {
-                        double prod = 1.0;
-                        for(unsigned k = 0; k < NDim; ++k) prod *= Bspline(d[k], s[k]);
-
-                        w[d.position()] = prod;
-                        sum_w2 += prod * prod;
-                    }
-
-                    for(grid_iterator<NDim> d(4); d; ++d) {
-                        double w1  = w[d.position()];
-                        double w2  = w1 * w1;
-                        double phi = v * w1 / sum_w2;
-
-                        index<NDim> j = i + (*d);
-
-                        t_delta(j) += w2 * phi;
-                        t_omega(j) += w2;
-                    }
+                    accumulate(l, td, to);
                 }
 
-                {
-                    for(ptrdiff_t i = 0; i < m; ++i) {
+                for(ptrdiff_t i = 0; i < static_cast<ptrdiff_t>(m); ++i) {
 #pragma omp atomic
-                        delta[i] += t_delta[i];
+                    delta[i] += t_delta[i];
 #pragma omp atomic
-                        omega[i] += t_omega[i];
-                    }
+                    omega[i] += t_omega[i];
                 }
             }
+#else
+            double *td = delta.data();
+            double *to = omega.data();
 
-            for(ptrdiff_t i = 0; i < m; ++i) {
+            for(ptrdiff_t l = 0; l < n; ++l) {
+                accumulate(l, td, to);
+            }
+#endif
+
+            for(ptrdiff_t i = 0; i < static_cast<ptrdiff_t>(m); ++i) {
                 phi[i] = safe_divide(delta[i], omega[i]);
             }
         }
@@ -479,22 +565,20 @@ class control_lattice_dense : public control_lattice<NDim> {
 
         double operator()(const point<NDim> &p) const {
             index<NDim> i;
-            point<NDim> s;
+            double b[NDim][4];
+            size_t strides[NDim];
 
             for(unsigned d = 0; d < NDim; ++d) {
                 double u = (p[d] - cmin[d]) * hinv[d];
-                i[d] = floor(u) - 1;
-                s[d] = u - floor(u);
+                double fu = floor(u);
+                i[d] = static_cast<size_t>(static_cast<ptrdiff_t>(fu) - 1);
+                Bspline4(u - fu, b[d]);
+                strides[d] = phi.stride_at(d);
             }
 
-            double f = 0;
-
-            for(grid_iterator<NDim> d(4); d; ++d) {
-                double w = 1.0;
-                for(unsigned k = 0; k < NDim; ++k) w *= Bspline(d[k], s[k]);
-
-                f += w * phi(i + (*d));
-            }
+            size_t base = phi.base_index(i, 4);
+            double f = 0.0;
+            stencil_ops<0, NDim>::eval(phi.data() + base, strides, b, 1.0, f);
 
             return f;
         }
@@ -580,24 +664,19 @@ class control_lattice_sparse : public control_lattice<NDim> {
                 if (!boxed(coo_min, *p, coo_max)) continue;
 
                 index<NDim> i;
-                point<NDim> s;
+                double b[NDim][4];
 
                 for(unsigned d = 0; d < NDim; ++d) {
                     double u = ((*p)[d] - cmin[d]) * hinv[d];
-                    i[d] = floor(u) - 1;
-                    s[d] = u - floor(u);
+                    double fu = floor(u);
+                    i[d] = static_cast<size_t>(static_cast<ptrdiff_t>(fu) - 1);
+                    Bspline4(u - fu, b[d]);
                 }
 
                 std::array< double, power<4, NDim>::value > w;
+                double *w_out = w.data();
                 double sum_w2 = 0.0;
-
-                for(grid_iterator<NDim> d(4); d; ++d) {
-                    double prod = 1.0;
-                    for(unsigned k = 0; k < NDim; ++k) prod *= Bspline(d[k], s[k]);
-
-                    w[d.position()] = prod;
-                    sum_w2 += prod * prod;
-                }
+                stencil_ops<0, NDim>::weights(b, 1.0, w_out, sum_w2);
 
                 for(grid_iterator<NDim> d(4); d; ++d) {
                     double w1  = w[d.position()];
@@ -650,19 +729,20 @@ class control_lattice_sparse : public control_lattice<NDim> {
 
         double operator()(const point<NDim> &p) const {
             index<NDim> i;
-            point<NDim> s;
+            double b[NDim][4];
 
             for(unsigned d = 0; d < NDim; ++d) {
                 double u = (p[d] - cmin[d]) * hinv[d];
-                i[d] = floor(u) - 1;
-                s[d] = u - floor(u);
+                double fu = floor(u);
+                i[d] = static_cast<size_t>(static_cast<ptrdiff_t>(fu) - 1);
+                Bspline4(u - fu, b[d]);
             }
 
             double f = 0;
 
             for(grid_iterator<NDim> d(4); d; ++d) {
                 double w = 1.0;
-                for(unsigned k = 0; k < NDim; ++k) w *= Bspline(d[k], s[k]);
+                for(unsigned k = 0; k < NDim; ++k) w *= b[k][d[k]];
 
                 f += w * get_phi(i + (*d));
             }
